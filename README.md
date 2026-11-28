@@ -5,17 +5,18 @@
 > | 上游 | [Ebony-Vinyl/dsh-our-free-model](https://github.com/Ebony-Vinyl/dsh-our-free-model) |
 > | 本仓库 | `REALOIYO/dsh-our-free-model`，维护分支 **`fix/codebuddy-11128`**（默认分支） |
 > | 基线 | **`v2.5.3`**（commit `e465d73`） |
-> | 改动规模 | **26 个提交 · 49 个文件 · +3512 / −559 行**（含重新生成的 `pack.js`） |
-> | 独有改动 | ① 修 `buddy`（CodeBuddy）渠道被腾讯网关拦截的 `HTTP 400 / code 11128`<br>② 修 `codearts`（华为 CodeArts）渠道**发消息即报密钥无效**<br>③ trae 缓存归因（解码 `metadata` / `timing_cost`） |
-> | 上游同步 | 已摘 **11 个**与 buddy 无关的上游修复（详见下表） |
-> | 验证环境 | DSH **`0.2.2-rc.1`** 桌面版 · Windows 11 · OFM `2.5.3` |
+> | 改动规模 | **27 个提交 · 51 个文件 · +3587 / −586 行**（含重新生成的 `pack.js`） |
+> | 独有改动 | ① 修 `buddy`（CodeBuddy）渠道被腾讯网关拦截的 `HTTP 400 / code 11128`<br>② 修 `codearts`（华为 CodeArts）渠道**发消息即报密钥无效**<br>③ trae 缓存归因（解码 `metadata` / `timing_cost`）<br>④ 修 `codearts` **签到领取 / 余额口径 / 到期折算**三处（2026-11-29） |
+> | 上游同步 | 已摘 **11 个**与 buddy 无关的上游修复（详见下表）；另有 3 处 codearts 修复从 gitee 渠道包上游同步 |
+> | 验证环境 | DSH **`0.2.2-rc.1`** 桌面版 · Windows 11 · OFM `2.6.0` |
 > | 详情 | **[FORK-PATCH.md](FORK-PATCH.md)** |
 >
 > **安装请认分支**：`github:REALOIYO/dsh-our-free-model#fix/codebuddy-11128`
 >
-> **版本号说明**：`package.json` 固定为 `2.5.3`，表示基线来源而非发行版本。本 fork
-> 内容与上游同号 tag 不同，也刻意不跟随上游递增（上游已到 `2.9.0`）。区分版本请认
-> commit，不要认 version 字段。
+> **版本号说明**：`package.json` 现为 `2.6.0`。早期固定 `2.5.3` 是为了标注基线来源，
+> 但 codearts 三处修复属于功能变更，继续沿用基线号会让安装端分不清装的是哪一版。
+> 现按 fork 自己的节奏递增，基线仍是 `v2.5.3`（见上表）。
+> 上游已到 `2.9.0`，**两者号段不对应**，区分版本仍建议认 commit。
 >
 > 下方为上游原始 README，其中 **插件市场入口、交流群、赞助、更新渠道均指向上游**，
 > 本 fork 不提供官方支持。本 fork 的实际能力与边界以 `FORK-PATCH.md` 为准。
@@ -70,6 +71,34 @@
 > 判据：`token-ledger.json` 里 `codearts|deepseek-v4.1-flash` 修复前 4 请求 4 错、
 > 输入输出全 0；修复后正常出流。
 >
+> **二之二、codearts 积分链路补丁（独有，2026-11-29）**
+>
+> OFM 里的 codearts 渠道来自 gitee 上游
+> [`iJetLi/deepseek-harness-codearts`](https://gitee.com/iJetLi/deepseek-harness-codearts)
+> 的 vendor 快照（吸收 `345f0a07`，2026-10-06）。**它和市场里的
+> `elegant01/dsh-codearts` 不是同一份代码**：那份走 OAuth2 + PKCE + DPoP，
+> 这边走华为云 SDK-HMAC-SHA256 签名，凭据格式与面板都不同，不能互换。
+>
+> 快照落后上游 7 周，导致三处实质缺陷，本次按提交挑摘补齐：
+>
+> | # | 缺陷 | 现象 | 修法 |
+> |---|---|---|---|
+> | 1 | `!isCreditPackage` 提前返回 | 体验版账号永远显示「不在积分活动范围」，**签到一次都领不到** | 改为以 `/v1/ops/delivery` 活动列表为准；账户类型只用来修饰不可领取时的文案 |
+> | 2 | 总包当资源包累加 | 余额求和翻倍（实测 25500 → 51000），三档分档全错 | 总包只作汇总行不入 `packages`；补 `end_date` 折算与 `package_credit_expiring_amount` |
+> | 3 | 到期信息白算 | 基础积分包恒 `used=0`，轮换时先烧别的渠道临期积分，这两份闲置过期 | 基础包按套餐周期写 `deductionEndTime`，赠送包按临期额度写 `expiringRemaining` |
+>
+> 缺陷 1 的依据是上游 2026-10-08 实测：体验版账号
+> （`spec_code=codearts.agent.trial`、`is_credit_package=false`、
+> `is_token_package=true`）的 `statistics/plugin` 里没有任何积分 metric，
+> 但同一凭据下活动列表明确返回可领取，`POST /v1/ops/claim` **HTTP 200 并真发 1000 积分**。
+> 旧的提前返回是假阴性。
+>
+> 另补服务端幂等码 `40001`（「尚未到达权益刷新时间，暂时无法领取」）→ 判
+> `already-claimed` 而非 `failed`，避免用户重复点击时看到并不存在的故障。
+>
+> 回归守卫：`scripts/codearts-fix-test.mjs`（7 组，含 4 个变异验证有牙），
+> 全部用替身 fetch，不发真实请求、不需要真实凭据。
+>
 > **三、选择性同步上游修复（已摘 11 个）**
 >
 > | commit | 内容 | 为什么摘 |
@@ -100,8 +129,10 @@
 >
 > ### ⚠️ 版本号与安装
 >
-> `package.json` 固定为 **`2.5.3`**，表示基线来源而非发行版本，也刻意不跟随上游递增
-> （上游已到 `2.9.0`）。区分版本请认 commit。
+> `package.json` 现为 **`2.6.0`**。早期固定 `2.5.3` 是为了标注基线来源，
+> 但 codearts 三处修复属于功能变更，继续沿用基线号会让安装端分不清装的是哪一版。
+> 现按 fork 自己的节奏递增；基线仍是 `v2.5.3`，上游已到 `2.9.0`，
+> **两者号段不对应**，区分版本仍建议认 commit。
 >
 > - 安装：认分支 `#fix/codebuddy-11128`，**不要用 `main`**
 >   （`main` 是纯上游镜像，不含任何本 fork 改动）
@@ -265,7 +296,7 @@ PROFILE_UPGRADE_REQUIRED: offline dependency migration is not yet available
 以真实目录手工安装时，使用可信源码打出的本地 tarball：
 
 1. 创建 `<DSH_HOME>/profiles/<profile>/vendor/`，在审核过的本仓库目录运行 `npm pack --ignore-scripts --pack-destination "<DSH_HOME>/profiles/<profile>/vendor"`，或将本仓库正式发布的同版本 tarball 放入该目录。本地打包不执行 npm 发布。
-2. 在 profile 的 `package.json` 的 dependencies 中加入 `"dsh-our-free-model": "file:./vendor/dsh-our-free-model-2.5.3.tgz"`。文件名版本跟随仓库 `package.json`，不要改成同名 npm 注册表版本；再通过宿主的安装流程解析依赖。
+2. 在 profile 的 `package.json` 的 dependencies 中加入 `"dsh-our-free-model": "file:./vendor/dsh-our-free-model-2.6.0.tgz"`。文件名版本跟随仓库 `package.json`，不要改成同名 npm 注册表版本；再通过宿主的安装流程解析依赖。
 3. 在 dsh.profile.bundles 末尾追加 `"dsh-our-free-model"`。
 
 包管理器拥有这份安装的字节时，同时将 bundle config 或插件 `settings.json` 的 `distribution` 设为 `managed`，由包管理器统一更新；应用内升级、公告 feed 与热重载会停用，模型功能保留。以后更新时替换可信 tarball 并同步依赖路径，避免包管理器按旧锁文件恢复旧版本。

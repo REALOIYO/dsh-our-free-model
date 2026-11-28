@@ -107,6 +107,18 @@ export const CODEARTS_DAILY_LOGIN_TYPE = 'USER_LOGIN'
  */
 const CLAIMED_STATUSES: readonly string[] = ['CLAIMED', 'CONFIRMED', 'CONSUMED']
 
+/**
+ * 「今天已领过」的服务端业务码。
+ *
+ * 实测（2026-10-08，永久 AK/SK 首次领取成功后再发一次 `POST /v1/ops/claim`）：
+ * `HTTP 200 {\"code\":40001,\"message\":\"尚未到达权益刷新时间，暂时无法领取\",\"data\":null}`。
+ * 活动列表的 `claimable` 会在一段时间内保持 true，故这是重复点击的主要出口。
+ *
+ * 必须判成 `already-claimed` 而不是 `failed` —— 否则用户重复点击会看到一个
+ * 并不存在的故障。
+ */
+const CODEARTS_ALREADY_CLAIMED_CODE = 40001
+
 /** 请求超时（毫秒）。与 `credits.ts` 的 30s 同口径。 */
 const REQUEST_TIMEOUT_MS = 30_000
 
@@ -148,6 +160,15 @@ const CREDIT_METRIC_LABELS: Readonly<Record<string, string>> = {
 
 /** 总额 metric 的名字（其余分类明细不参与总额计算，避免重复累加）。 */
 const TOTAL_CREDIT_METRIC = 'usageTotalPackageCredit'
+
+/**
+ * 基础积分包的 metric 名。
+ *
+ * 只有这个分类能拿到确切的到期时刻 —— 它随**套餐周期**（响应顶层的
+ * `end_date`）重置。赠送包（签到/活动，逐笔「发放日 +30 天」）与按需包
+ * （实时结算）都没有可用的逐包到期字段，故不能套用套餐周期。
+ */
+const BASIC_CREDIT_METRIC = 'usageBasicPackageCredit'
 
 /** 账户/套餐信息（`statistics/plugin` 解析结果）。 */
 export interface CodeArtsAccountInfo {
@@ -257,6 +278,25 @@ function readNumber(source: Record<string, unknown>, key: string): number {
 function readString(source: Record<string, unknown>, key: string): string {
   const value = source[key]
   return typeof value === 'string' ? value : ''
+}
+
+/**
+ * 从 JSON 安全读取数字，但**区分「缺失」与「0」**（缺失/非法返回 `undefined`）。
+ *
+ * 与 {@link readNumber} 的分工：那个返回 0 是刻意的（`package_credit_amount`
+ * 缺失时按「额度为 0」处理，让「0 额度分类不列为资源包」的判据成立）；
+ * 但 `package_credit_expiring_amount` 缺失表示**上游没给这个口径**，
+ * 与「给了且为 0」是两件事 —— 前者要显示「无此信息」，后者要显示
+ * 「无临期额度」。混用会让没有该字段的账户凭空多出一句「0 即将到期」。
+ */
+function readOptionalNumber(source: Record<string, unknown>, key: string): number | undefined {
+  const value = source[key]
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const parsed = Number(value)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return undefined
 }
 
 /**
@@ -387,11 +427,55 @@ async function signedSnapRequest(
  * 没有任何 credit metric 时返回 `undefined`（= 该账户没有积分口径），
  * 与 `total: 0`（有口径但余额为 0）严格区分。
  */
-function parseCreditBalance(metrics: unknown): CreditBalance | undefined {
+/**
+ * 把 `YYYY-MM-DD` 形式的日期解析成毫秒时间戳（解析不出返回 `undefined`）。
+ *
+ * ⚠️ 服务端下发的是**纯日期**（`end_date: "2026-10-27"`），不含时刻与时区。
+ * 按 ISO 8601 规范，纯日期形式 `YYYY-MM-DD` **必须**按 UTC 解释 ——
+ * 这正好对应服务端的语义：套餐在 `end_date` 当天 00:00 UTC
+ * （= 北京时间 08:00）结束。
+ *
+ * ⚠️ 解析不出就返回 `undefined`（= 到期时间未知），**绝不**用
+ * `Date.now()` 之类的值兜底：那会把「未知」伪装成「已到期」。
+ */
+function parseDateMs(value: string): number | undefined {
+  const trimmed = value.trim()
+  if (trimmed.length === 0) return undefined
+  const ms = Date.parse(trimmed)
+  return Number.isFinite(ms) && ms > 0 ? ms : undefined
+}
+
+function parseCreditBalance(
+  metrics: unknown,
+  packageEndDate?: string,
+): CreditBalance | undefined {
   if (!Array.isArray(metrics)) return undefined
   const packages: CreditPackage[] = []
   let totalRemain: number | undefined
   let sawAnyCreditMetric = false
+  /**
+   * 「即将到期」的额度总额（`package_credit_expiring_amount`）。
+   *
+   * ⚠️ **只从总额 metric 上取一次，不累加各分类** —— 实测
+   * `usageTotalPackageCredit` 与 `usageBonusPackageCredit` **同时**带 2000
+   * （2026-10-20 真实账号），累加会得到 4000，凭空翻倍。
+   *
+   * ⚠️ 缺失该键与值为 0 严格区分：缺失 = 上游没给这个口径（`undefined`），
+   * 0 = 给了且当前没有即将到期的额度。
+   */
+  let expiringTotal: number | undefined
+  /**
+   * 套餐周期结束时刻（`end_date` 的毫秒值；解析不出为 `undefined`）。
+   *
+   * ⚠️ 这个日期**只适用于「基础积分包」**：官方计费文档写明个人体验版
+   * 「到期系统会自动免费续期，不会产生任何费用」，但**基础积分包**确实随
+   * 套餐周期重置（截图实测：套餐 2026-09-26 → 2026-10-27，基础包 500 分
+   * 同期作废）。
+   *
+   * ⚠️ **不能**套到赠送包/按需包上：签到积分的有效期是「发放日 +30 天」
+   * （逐笔各不相同），按需包按消费实时结算。给它们套套餐周期就是编造。
+   */
+  const packageEndMs = packageEndDate === undefined ? undefined : parseDateMs(packageEndDate)
 
   for (const item of metrics) {
     if (typeof item !== 'object' || item === null) continue
@@ -404,21 +488,63 @@ function parseCreditBalance(metrics: unknown): CreditBalance | undefined {
     const amount = readNumber(record, 'package_credit_amount')
     const used = readNumber(record, 'package_credit_used')
     const remain = readNumber(record, 'package_credit_remain')
-    if (name === TOTAL_CREDIT_METRIC) totalRemain = remain
+    if (name === TOTAL_CREDIT_METRIC) {
+      totalRemain = remain
+      // 只认总额 metric 上的那个标量（见上方注释：分类上也有同名字段）。
+      const expiring = readOptionalNumber(record, 'package_credit_expiring_amount')
+      if (expiring !== undefined && expiring > 0) expiringTotal = expiring
+      /**
+       * ★ **总包不列为资源包**：它是「基础 + 按需 + 赠送」的**汇总行**，
+       * 与下面三个分类是同一批积分的两种视图。
+       *
+       * 把它和分类一起 push 会让 `packages` 求和**翻倍**（实测 2026-10-20：
+       * 总包 25500 + 基础 500 + 赠送 25000 = 51000，而 `total` 是 25500）。
+       * 那不只是数字难看 —— 三档分档（永久/长期/临期）是按 `packages`
+       * 逐包累加的，重复计数会让「永久桶」凭空多出一倍。
+       *
+       * `totalRemain` 已单独记下总额，`total` 不受影响。
+       */
+      continue
+    }
     // 额度为 0 的分类不列为资源包：列出来只会让「N 个资源包」虚高。
     if (amount <= 0 && remain <= 0) continue
+    /**
+     * 只有**基础积分包**能拿到确切的到期时刻（= 套餐周期结束）。
+     *
+     * 其余分类（按需 / 赠送）如实留空 —— `undefined` 表示「到期时间未知」。
+     * 绝不拿套餐周期去套它们：签到积分的有效期是逐笔「发放日 +30 天」，
+     * 套错了会让用户以为明天就作废。
+     */
+    const deductionEndTime = name === BASIC_CREDIT_METRIC ? packageEndMs : undefined
+    /**
+     * 本分类里「即将到期」的额度。
+     *
+     * ⚠️ 只在**没有确切到期时刻**时才需要它（赠送 / 按需包）：拿不到
+     * `deductionEndTime` 就会把整包算进永久桶，而那 25000 分里其实有 2000
+     * 快作废 —— 只说「另有 2000 即将到期」而不调整分档，两个数字会打架。
+     *
+     * ⚠️ 基础包已有真实时刻，**不**读本字段：两者同时生效会重复计入临期。
+     */
+    const expiringRaw = deductionEndTime === undefined
+      ? readOptionalNumber(record, 'package_credit_expiring_amount')
+      : undefined
+    // 夹在 [0, remain] 内：上游若给超（不该发生），宁可少算临期，
+    // 也不让「永久 + 临期」超过本包余额。
+    const expiringRemaining = expiringRaw === undefined || expiringRaw <= 0
+      ? undefined
+      : Math.min(expiringRaw, remain)
     packages.push({
       name: label,
       unit: 'credit',
       remaining: remain,
       total: amount,
       used,
-      // `statistics/plugin` 不下发资源包的有效性/周期字段（那是腾讯侧的形态）。
-      // 这里如实置为有效、周期留空，而不是臆造一个到期时间。
       active: true,
       cycleStartTime: '',
       cycleEndTime: '',
-      expiredTime: '',
+      expiredTime: deductionEndTime === undefined ? '' : new Date(deductionEndTime).toISOString(),
+      ...deductionEndTime === undefined ? {} : { deductionEndTime },
+      ...expiringRemaining === undefined ? {} : { expiringRemaining },
     })
   }
 
@@ -426,7 +552,12 @@ function parseCreditBalance(metrics: unknown): CreditBalance | undefined {
   const total = roundCredits(
     totalRemain ?? packages.reduce((sum, pkg) => sum + pkg.remaining, 0),
   )
-  return { total, packages, expiredTotal: 0 }
+  return {
+    total,
+    packages,
+    expiredTotal: 0,
+    ...expiringTotal === undefined ? {} : { expiringTotal },
+  }
 }
 
 /**
@@ -478,7 +609,7 @@ export async function fetchCodeArtsAccountInfoDetailed(
       specCode: readString(pkg, 'spec_code'),
       packageName: packageNameCn.length > 0 ? packageNameCn : packageNameEn,
       packageStatus: readString(pkg, 'status'),
-      credit: parseCreditBalance(data.metrics),
+      credit: parseCreditBalance(data.metrics, readString(data, 'end_date')),
     },
   }
 }
@@ -553,17 +684,30 @@ export function findDailyCheckinActivity(
  *
  * 步骤与判定顺序（每一步都对应一个**对用户含义不同**的结果）：
  *
- * 1. 查账户类型 —— 查询失败 → `failed`；非积分账户 → `inactive`
- *    （活动范围明确限定「已升级到积分计费模式的用户」，Token 账户不该被
- *    报成「领取失败」）；
- * 2. 查活动列表 —— 查询失败 → `failed`；无 `USER_LOGIN` 活动 → `inactive`；
- * 3. 活动不可领取且状态属已领取态 → `already-claimed`；其余不可领取 → `inactive`；
- * 4. `POST /v1/ops/claim` —— 失败 → `failed`；
- * 5. 响应 `id !== null` 时补 `POST /v1/ops/confirm`（漏掉会让积分停在待确认）；
- * 6. 成功 → `claimed`。
+ * 1. 查账户类型 —— 查询失败 → `failed`；
+ * 2. 查活动列表 —— 查询失败 → `failed`；
+ * 3. **以活动列表为准**：无 `USER_LOGIN` 活动 / 不可领取时，才用账户类型给出
+ *    `inactive` 的说明文案（非积分账户 → 「不在积分活动范围」，否则 → 「未找到
+ *    每日签到活动」）；活动可领取 → **直接领**（不看 `isCreditPackage`）；
+ * 4. 活动不可领取且状态属已领取态 → `already-claimed`；其余不可领取 → `inactive`；
+ * 5. `POST /v1/ops/claim` —— 失败 → `failed`（业务码 `40001` 例外，见下）；
+ * 6. 响应 `id !== null` 时补 `POST /v1/ops/confirm`（漏掉会让积分停在待确认）；
+ * 7. 成功 → `claimed`。
  *
- * 注意第 3 步是**唯一的幂等保护**：本协议没有幂等键，也没有服务端
- * 「今天已签到」业务码可依赖，因此预检不能省。
+ * ⚠️ **为什么不再用 `isCreditPackage` 当门禁**（2026-10-08 实测）：
+ * 体验版账号（`spec_code=codearts.agent.trial`、`is_credit_package=false`、
+ * `is_token_package=true`）的 `statistics/plugin` 里**没有**任何积分 metric，
+ * 但同一凭据下 `GET /v1/ops/delivery` 明确返回 `USER_LOGIN` 活动且
+ * `claimable:true`，`POST /v1/ops/claim` 实测 **HTTP 200 并真发 1000 积分**
+ * （`status:"CLAIMED"`、`totalAmount:1000`）。旧的 `!isCreditPackage ⇒ inactive`
+ * 提前返回是**假阴性**：凭据修好了也永远显示「Token 计费账户，不在积分活动范围」，
+ * 用户永远看不到「签到成功」。故改为「活动列表说了算」——服务端给了可领取的
+ * 每日签到活动就领，账户类型只用来**修饰不可领取时的文案**。
+ *
+ * 注意第 4 步是主要的幂等保护：本协议没有幂等键，预检不能省。此外服务端在
+ * 重复领取时回业务码 `40001`（「尚未到达权益刷新时间，暂时无法领取」，实测），
+ * 该码必须如实判为 `already-claimed` 而不是 `failed` —— 否则用户重复点击会看到
+ * 一个并不存在的故障。
  */
 export async function claimCodeArtsDailyCheckin(
   credential: CodeArtsCredential,
@@ -574,14 +718,6 @@ export async function claimCodeArtsDailyCheckin(
     return { kind: 'failed', code: -1, message: `账户信息查询失败：${infoResult.message}` }
   }
   const info = infoResult.info
-  if (!info.isCreditPackage) {
-    return {
-      kind: 'inactive',
-      message: info.isTokenPackage
-        ? 'Token 计费账户，不在积分活动范围'
-        : '非积分计费账户，不在积分活动范围',
-    }
-  }
 
   const activitiesResult = await fetchCodeArtsOpsActivitiesDetailed(credential, fetcher)
   if (!activitiesResult.ok) {
@@ -589,7 +725,16 @@ export async function claimCodeArtsDailyCheckin(
   }
   const activity = findDailyCheckinActivity(activitiesResult.activities)
   if (activity === undefined) {
-    return { kind: 'inactive', message: '未找到每日签到活动' }
+    // 活动列表是权威：服务端没给每日签到活动 ⇒ 该账号确实不在活动范围。
+    // 此时才用账户类型修饰文案（`isCreditPackage=false` 的账号给出更具体的原因）。
+    return {
+      kind: 'inactive',
+      message: info.isCreditPackage
+        ? '未找到每日签到活动'
+        : info.isTokenPackage
+          ? 'Token 计费账户，不在积分活动范围'
+          : '非积分计费账户，不在积分活动范围',
+    }
   }
   if (!activity.claimable) {
     return CLAIMED_STATUSES.includes(activity.status)
@@ -608,6 +753,12 @@ export async function claimCodeArtsDailyCheckin(
     fetcher,
   )
   if (!claimResult.ok) {
+    // 服务端幂等业务码：活动列表缓存还没刷新时重复领取会回 40001
+    // （实测文案「尚未到达权益刷新时间，暂时无法领取」）。这是**今天已经领过**，
+    // 不是故障；判成 failed 会让用户看到一个并不存在的错误。
+    if (claimResult.code === CODEARTS_ALREADY_CLAIMED_CODE) {
+      return { kind: 'already-claimed', message: '今天已领取' }
+    }
     return { kind: 'failed', code: claimResult.code, message: claimResult.message }
   }
 

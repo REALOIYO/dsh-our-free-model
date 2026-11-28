@@ -237,6 +237,22 @@ export interface CreditPackage {
    * 依赖方必须把 `undefined` 当作「到期时间未知」而不是「已过期」。
    */
   deductionEndTime?: number
+  /**
+   * 本包中**即将到期**的剩余额度（可选；缺省 = 上游未给该口径）。
+   *
+   * 为什么需要它（只有 `CreditBalance.expiringTotal` 不够）：总额口径只能
+   * 说明「有 N 快作废」，但分档是**逐包**累加的。只把 N 放在汇总字段上，
+   * 分档就会把整包算进永久桶 —— 例如赠送包 25000 里其实有 2000 快作废，
+   * 面板会同时显示「25000 永久」和「2000 临期」，两个数字互相打架
+   * （用户 2026-10-20 报障：「2000+500临期不应该是2500嘛」）。
+   *
+   * ⇒ 拆到包上：临期桶 += `expiringRemaining`，永久桶 += 余下部分。
+   * 必须与前端 `splitCreditsByExpiry` 同规则，否则徽标与面板会不一致。
+   *
+   * ⚠️ 仅在有确切 `deductionEndTime` 时缺失是**正常**的（基础包用周期算），
+   * 两者同时生效会重复计入临期。
+   */
+  expiringRemaining?: number
 }
 
 /** 账号的积分余额汇总。 */
@@ -259,6 +275,17 @@ export interface CreditBalance {
    * UI 可以据此提示「另有 N 已失效」，既不误导也不丢信息。
    */
   expiredTotal: number
+  /**
+   * 「即将到期」的额度总额（可选；缺省 = 上游未给该口径）。
+   *
+   * 只从总额 metric 上取一次，**不是**各分类之和：实测
+   * `usageTotalPackageCredit` 与 `usageBonusPackageCredit` 同时带 2000，
+   * 累加会凭空翻倍。
+   *
+   * 本字段保留为**总额口径**用于交叉校验（应等于各包 `expiringRemaining`
+   * 之和）；真正的分档走 `packages[].expiringRemaining`。
+   */
+  expiringTotal?: number
 }
 
 /**

@@ -17,9 +17,9 @@
 | 本仓库 | `https://github.com/REALOIYO/dsh-our-free-model` |
 | 维护分支 | **`fix/codebuddy-11128`**（已设为仓库默认分支） |
 | 基线 | tag **`v2.5.3`**（commit `e465d73`） |
-| 提交总数 | **26 个**（buddy 补丁 2 + codearts 补丁 2 + trae 归因 3 + 早期 cherry-pick 3 + 上游同步 11 + 文档/构建 5） |
-| 改动规模 | **49 个文件 · +3512 / −559 行**（含重新生成的 `pack.js`） |
-| 验证环境 | DSH **`0.2.2-rc.1`** 桌面版 · Windows 11 · OFM `2.5.3` |
+| 提交总数 | **29 个**（buddy 补丁 2 + codearts 补丁 4 + trae 归因 3 + 早期 cherry-pick 3 + 上游同步 11 + 文档/构建 6） |
+| 改动规模 | **53 个文件 · +3587 / −586 行**（含重新生成的 `pack.js`） |
+| 验证环境 | DSH **`0.2.2-rc.1`** 桌面版 · Windows 11 · OFM `2.6.0` |
 
 `main` 分支只是上游镜像，**不包含任何本 fork 的修改**。
 
@@ -53,6 +53,7 @@
 | 24 | `6b891f6` | 16 个 provider 补 modelsUrl | 上游同步（#538） |
 | 25 | `df99b5e` | ChannelNetworkError 补 code | 上游同步（#650） |
 | 26 | `9cc2e90` | trae：命中量从 inputTokens 扣除 | 上游同步（#675）+ 本 fork 合并 |
+| 27 | 本次 | codearts 积分链路三处修复（签到门禁 / 余额口径 / 到期折算） | **本 fork 独有**，摘自 gitee 渠道包上游 |
 
 ## codearts 渠道补丁（本 fork 独有）
 
@@ -109,6 +110,79 @@
 - **`TM.00001041 并发会话数已达上限(3个)`**：华为侧按账号限并发，
   多账号时插件会自动换号；若某账号长期占满，可在 Channel Pack 里把它拖到后面
 
+## codearts 积分链路补丁（本 fork 独有，2026-11-29）
+
+### 来源与边界
+
+OFM 的 codearts 渠道来自 gitee
+[`iJetLi/deepseek-harness-codearts`](https://gitee.com/iJetLi/deepseek-harness-codearts)
+的 vendor 快照（`vendor/channel-pack/`，吸收提交 `345f0a07`，2026-10-06）。
+
+⚠️ **它与插件市场的 [`elegant01/dsh-codearts`](https://github.com/elegant01/dsh-codearts)
+不是同一份代码**：那份登录走 OAuth2 + PKCE + DPoP，这边走华为云
+SDK-HMAC-SHA256 签名；凭据格式、面板、渠道集合全都不同，**不能互换安装**。
+换过去会连带把现在能用的模型调用一起弄坏。
+
+快照落后该上游 7 周（上游在 2026-11-28 仍在提交），`codearts-credits.ts`
+从 655 行长到 914 行。本次按提交挑摘，修三处实质缺陷。
+
+### 缺陷 1：签到对体验版账号是假阴性
+
+原实现第一道门：
+
+```ts
+if (!info.isCreditPackage) {
+  return { kind: 'inactive', message: 'Token 计费账户，不在积分活动范围' }
+}
+```
+
+上游 2026-10-08 实测推翻了这条：体验版账号
+（`spec_code=codearts.agent.trial`、`is_credit_package=false`、
+`is_token_package=true`）的 `statistics/plugin` 里**没有任何积分 metric**，
+但同一凭据下 `GET /v1/ops/delivery` 返回 `USER_LOGIN` 活动且 `claimable:true`，
+`POST /v1/ops/claim` **HTTP 200 并真发 1000 积分**。
+
+⇒ 修复前这类账号永远显示「不在积分活动范围」，**签到一次都领不到**。
+现改为以活动列表为准，账户类型只用来修饰「不可领取」时的文案。
+
+### 缺陷 2：余额口径三处错
+
+- `usageTotalPackageCredit` 是**汇总行**，原实现把它和基础/按需/赠送三个分类
+  一起 push 进 `packages`，求和翻倍（实测 25500 → 51000），三档分档全错；
+- 不读顶层 `end_date`，基础积分包的到期时刻算不出来；
+- 不读 `package_credit_expiring_amount`，「另有 2000 即将到期」和分档数字打架；
+- 未区分「字段缺失」与「值为 0」，没有该口径的账户会凭空多一句「0 即将到期」。
+
+### 缺陷 3：到期信息算出来却没人用
+
+`codearts-credits.ts` 早就算好 `deductionEndTime` 写进包对象，但下游从不读它。
+后果：面板显示到期日、轮换从不消耗它，两个账号的基础积分包恒 `used = 0`，
+**别的渠道的临期积分被优先烧掉，这两份闲置过期**（上游 issue #187）。
+
+本 fork 的轮换是「用户拖拽顺序优先」（`account-pool.ts` 的
+`getAvailableAccount`），不做到期排序，故本次修的是**数据如实产出**：
+基础包按套餐周期写 `deductionEndTime`，赠送包按临期额度写 `expiringRemaining`。
+
+### 附带：服务端幂等码 40001
+
+重复领取时服务端回 `{"code":40001,"message":"尚未到达权益刷新时间，暂时无法领取"}`。
+原实现判 `failed`，用户重复点击会看到并不存在的故障。现判 `already-claimed`。
+
+### 回归守卫
+
+`scripts/codearts-fix-test.mjs` —— 7 组，全部用替身 fetch，不发真实请求、
+不需要真实凭据。四个变异（恢复旧门禁、总包重新入列、丢弃 `expiringRemaining`、
+把 40001 判成 failed）逐条验证过均能变红。
+
+```bash
+node scripts/codearts-fix-test.mjs
+```
+
+### 未做（如实登记）
+
+- 未用真实 CodeArts 凭据跑线上验证：本次只有替身响应与上游实测记录作依据；
+- 「bad fetch」未定位到根因：三处源码（`pack.js` / `client.js` / 宿主）均无此串，
+  判断来自宿主 RPC 桥传输层（90 秒超时或 bridge 断连），需按日志复现。
 
 ## trae 缓存恒 0：根因是上游没分配缓存池（本 fork 独有）
 
@@ -256,13 +330,16 @@ timing_cost: name=llm_raw_chat_v2 provider_model_name=glm-5.2
 
 ## ⚠️ 版本号与安装
 
-本仓库 `package.json` 的版本号仍是 **`2.5.3`**，且**刻意不跟随上游递增**。
+本仓库 `package.json` 现为 **`2.6.0`**。
 
-原因：这个号的语义是「基线来源」，不是「发行版本」。上游已到 `2.9.0`，本地内容与它
-相差 263 个提交的选摘，既不能表示成 `2.5.4` 也不能表示成 `2.9.0`；任何一种递增都会
-误导使用者以为本 fork 跟上了对应上游版本。
+早期版本固定 `2.5.3`（= 基线来源），刻意不跟随上游递增，理由是上游已到 `2.9.0`，
+本地内容是 263 个提交的选摘，写 `2.5.4` 或 `2.9.0` 都会误导。
 
-因此**靠 commit 区分，不靠版本号**。安装时认分支或具体 commit：
+**2026-11-29 起改为按 fork 自己的节奏递增**：codearts 三处修复属于功能变更，
+继续沿用基线号会让安装端分不清装的是哪一版（此前版本号完全不能用来区分版本）。
+基线仍是 `v2.5.3`，与上游号段**不对应**，上游现在是 `2.9.x`。
+
+→ 版本号只用来区分本 fork 自己的发布；与上游的对应关系仍以 commit 为准。
 
 ```
 github:REALOIYO/dsh-our-free-model#fix/codebuddy-11128
