@@ -17,9 +17,9 @@
 | 本仓库 | `https://github.com/REALOIYO/dsh-our-free-model` |
 | 维护分支 | **`fix/codebuddy-11128`**（已设为仓库默认分支） |
 | 基线 | tag **`v2.5.3`**（commit `e465d73`） |
-| 提交总数 | **29 个**（buddy 补丁 2 + codearts 补丁 4 + trae 归因 3 + 早期 cherry-pick 3 + 上游同步 11 + 文档/构建 6） |
-| 改动规模 | **53 个文件 · +3587 / −586 行**（含重新生成的 `pack.js`） |
-| 验证环境 | DSH **`0.2.2-rc.1`** 桌面版 · Windows 11 · OFM `2.6.0` |
+| 提交总数 | **30 个**（buddy 补丁 2 + codearts 补丁 4 + trae 归因 3 + 早期 cherry-pick 3 + 上游同步 11 + 文档/构建 6 + DSH 0.3 兼容 1） |
+| 改动规模 | **56 个文件 · +4290 / −603 行**（含重新生成的 `pack.js`） |
+| 验证环境 | DSH **`0.3.0-rc.3`** 桌面版 · Windows 11 · OFM `2.6.1` |
 
 `main` 分支只是上游镜像，**不包含任何本 fork 的修改**。
 
@@ -258,6 +258,32 @@ timing_cost: name=llm_raw_chat_v2 provider_model_name=glm-5.2
   即可确认当时的真实情况。
 
 
+## DSH 0.3 兼容补丁（本 fork 独有，2026-12-15，OFM 2.6.1）
+
+DSH 升到 0.3.0 后，设置页 Our Free Model 报「无法连接插件后端 / admission unavailable」。
+bundle 与行级状态都 active、没有版本不满足，插件没被跳过。根因在 `src/trust.js`：
+`connection.admit()` 抛错时无条件转 503；0.3.0 的 `admit` 对浏览器 cookie 走
+`authenticateBrowser` → `peers.admit`，与内核自建的 `ConnectionTrustRequest` 不同形，
+而 web 服务器路由层已经先做了认证。于是每个请求都被自己的 503 挡死。
+
+改动（`package.json` 2.6.0 → 2.6.1，`src/adapter.js`、`src/trust.js`）：
+
+- **`src/trust.js`**：`admit()` / `requestRejection()` 抛错时不再直接回 503，而是先按固定字段
+  记一条诊断（`reason` 为 `admission-error-structural`，不含请求头与异常文本），再降级回
+  结构性围栏（loopback Host + 同源 / 桌面 relay Referer）。显式 401 / 403 原样返回。
+  结构围栏只会收紧不会放宽：非 loopback Host、跨站请求仍回 403。
+- **`src/adapter.js`**：新增 `imageRequestTarget()`，同时给出 0.2.2 的 `maxBytes` 与
+  0.3 的 `maxImageBytes` / `imageTargetBytes` 两套词表；`listModels()` 过滤
+  `kind === 'embedding'` 的条目；`prepareCall()` 对 embedding 模型抛 400。
+- **`package.json`**：`@deepseek-ai/dsh-commands` / `dsh-credentials` / `dsh-llm` 三个 peer
+  增加 `^0.2.1-rc.1 || ^0.2.2-rc.1 || ^0.3.0-rc.1`。
+- 测试同步：`scripts/trust-test.mjs` 与 `scripts/picker-test.mjs` 的断言从「Host 服务抛错
+  必须回 503」改为「降级到结构围栏」；其余 `standalone-lan` / `standalone-package` /
+  `catalog` / `aggregate-wiring` 失败是基线已有的，与本次无关。
+
+> 仅影响设置页 / 事件流的本地准入判定，不改变任何模型渠道的推理路径。
+> 原件备份在 `_bak/20261215-025232-ofm-admission-fallback/before/`。
+
 ## 上游同步记录（第一轮，8 个）
 
 这 8 个提交与 buddy **无任何交集**，摘入后不改变本 fork 的 buddy 行为：
@@ -330,7 +356,7 @@ timing_cost: name=llm_raw_chat_v2 provider_model_name=glm-5.2
 
 ## ⚠️ 版本号与安装
 
-本仓库 `package.json` 现为 **`2.6.0`**。
+本仓库 `package.json` 现为 **`2.6.1`**（2026-12-15 起加入 DSH 0.3 兼容修复）。
 
 早期版本固定 `2.5.3`（= 基线来源），刻意不跟随上游递增，理由是上游已到 `2.9.0`，
 本地内容是 263 个提交的选摘，写 `2.5.4` 或 `2.9.0` 都会误导。

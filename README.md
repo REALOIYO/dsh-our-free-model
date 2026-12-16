@@ -5,15 +5,15 @@
 > | 上游 | [Ebony-Vinyl/dsh-our-free-model](https://github.com/Ebony-Vinyl/dsh-our-free-model) |
 > | 本仓库 | `REALOIYO/dsh-our-free-model`，维护分支 **`fix/codebuddy-11128`**（默认分支） |
 > | 基线 | **`v2.5.3`**（commit `e465d73`） |
-> | 改动规模 | **27 个提交 · 51 个文件 · +3587 / −586 行**（含重新生成的 `pack.js`） |
-> | 独有改动 | ① 修 `buddy`（CodeBuddy）渠道被腾讯网关拦截的 `HTTP 400 / code 11128`<br>② 修 `codearts`（华为 CodeArts）渠道**发消息即报密钥无效**<br>③ trae 缓存归因（解码 `metadata` / `timing_cost`）<br>④ 修 `codearts` **签到领取 / 余额口径 / 到期折算**三处（2026-11-29） |
+> | 改动规模 | **30 个提交 · 56 个文件 · +4290 / −603 行**（含重新生成的 `pack.js`） |
+> | 独有改动 | ① 修 `buddy`（CodeBuddy）渠道被腾讯网关拦截的 `HTTP 400 / code 11128`<br>② 修 `codearts`（华为 CodeArts）渠道**发消息即报密钥无效**<br>③ trae 缓存归因（解码 `metadata` / `timing_cost`）<br>④ 修 `codearts` **签到领取 / 余额口径 / 到期折算**三处（2026-11-29）<br>⑤ 兼容 DSH 0.3：图片目标双词表、过滤 embedding 模型、Host 准入失败降级为结构围栏（2026-12-15） |
 > | 上游同步 | 已摘 **11 个**与 buddy 无关的上游修复（详见下表）；另有 3 处 codearts 修复从 gitee 渠道包上游同步 |
-> | 验证环境 | DSH **`0.2.2-rc.1`** 桌面版 · Windows 11 · OFM `2.6.0` |
+> | 验证环境 | DSH **`0.3.0-rc.3`** 桌面版 · Windows 11 · OFM `2.6.1` |
 > | 详情 | **[FORK-PATCH.md](FORK-PATCH.md)** |
 >
 > **安装请认分支**：`github:REALOIYO/dsh-our-free-model#fix/codebuddy-11128`
 >
-> **版本号说明**：`package.json` 现为 `2.6.0`。早期固定 `2.5.3` 是为了标注基线来源，
+> **版本号说明**：`package.json` 现为 `2.6.1`（2.6.0 之后加入 DSH 0.3 兼容修复）。早期固定 `2.5.3` 是为了标注基线来源，
 > 但 codearts 三处修复属于功能变更，继续沿用基线号会让安装端分不清装的是哪一版。
 > 现按 fork 自己的节奏递增，基线仍是 `v2.5.3`（见上表）。
 > 上游已到 `2.9.0`，**两者号段不对应**，区分版本仍建议认 commit。
@@ -129,7 +129,7 @@
 >
 > ### ⚠️ 版本号与安装
 >
-> `package.json` 现为 **`2.6.0`**。早期固定 `2.5.3` 是为了标注基线来源，
+> `package.json` 现为 **`2.6.1`**（2.6.0 之后加入 DSH 0.3 兼容修复）。早期固定 `2.5.3` 是为了标注基线来源，
 > 但 codearts 三处修复属于功能变更，继续沿用基线号会让安装端分不清装的是哪一版。
 > 现按 fork 自己的节奏递增；基线仍是 `v2.5.3`，上游已到 `2.9.0`，
 > **两者号段不对应**，区分版本仍建议认 commit。
@@ -296,7 +296,7 @@ PROFILE_UPGRADE_REQUIRED: offline dependency migration is not yet available
 以真实目录手工安装时，使用可信源码打出的本地 tarball：
 
 1. 创建 `<DSH_HOME>/profiles/<profile>/vendor/`，在审核过的本仓库目录运行 `npm pack --ignore-scripts --pack-destination "<DSH_HOME>/profiles/<profile>/vendor"`，或将本仓库正式发布的同版本 tarball 放入该目录。本地打包不执行 npm 发布。
-2. 在 profile 的 `package.json` 的 dependencies 中加入 `"dsh-our-free-model": "file:./vendor/dsh-our-free-model-2.6.0.tgz"`。文件名版本跟随仓库 `package.json`，不要改成同名 npm 注册表版本；再通过宿主的安装流程解析依赖。
+2. 在 profile 的 `package.json` 的 dependencies 中加入 `"dsh-our-free-model": "file:./vendor/dsh-our-free-model-2.6.1.tgz"`。文件名版本跟随仓库 `package.json`，不要改成同名 npm 注册表版本；再通过宿主的安装流程解析依赖。
 3. 在 dsh.profile.bundles 末尾追加 `"dsh-our-free-model"`。
 
 包管理器拥有这份安装的字节时，同时将 bundle config 或插件 `settings.json` 的 `distribution` 设为 `managed`，由包管理器统一更新；应用内升级、公告 feed 与热重载会停用，模型功能保留。以后更新时替换可信 tarball 并同步依赖路径，避免包管理器按旧锁文件恢复旧版本。

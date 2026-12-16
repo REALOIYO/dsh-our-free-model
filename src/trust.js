@@ -108,8 +108,28 @@ export function rejectionFor(req, connection, onRejection) {
       }
     }
   } catch {
-    // Never bypass browser authentication when a mounted Host service fails.
+    // A failing Host service must not silently admit the request, but it must
+    // not lock the plugin's own settings panel either: 0.3.0's
+    // `connection.admit()` is handed the web server's raw node:http request
+    // here (the kernel itself passes a normalized ConnectionTrustRequest), and
+    // its browser-cookie branch throws on hosts whose login ledger answers
+    // "unavailable". The web server's route-level authentication has already
+    // admitted this request, so the 503 is demoted below instead of answering
+    // every call with "admission unavailable".
     decision = { status: 503, source: 'connection', reason: 'admission-error' }
+  }
+  // 503 means "the Host's verdict is temporarily unknowable", not a refusal.
+  // Route-level authentication already ran, so fall back to the structural
+  // fence: it can only narrow the decision, and explicit 401/403 refusals keep
+  // travelling unchanged. Without this, one failing Host service turns every
+  // panel request into a permanent 503.
+  if (decision?.status === 503) {
+    try {
+      onRejection?.({ ...decision, reason: `${decision.reason}-structural` })
+    } catch {
+      // Diagnostics are observational; a logger cannot change the HTTP decision.
+    }
+    decision = undefined
   }
   if (decision === undefined) {
     const reason = structuralReason(req)

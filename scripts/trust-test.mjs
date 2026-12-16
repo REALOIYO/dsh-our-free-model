@@ -87,14 +87,23 @@ check('a mounted connection service decides', () => {
   assert.equal(rejectionFor(req({ host: '127.0.0.1:8080' }), { admit: () => ({ rejection: 401 }) }), 401)
   assert.equal(rejectionFor(req({ host: '127.0.0.1:8080' }), { admit: () => ({ rejection: 403 }) }), 403)
 })
-check('a throwing connection service never bypasses Host authentication', () => {
+// DSH 0.3 fork patch (2.6.1): the Host's `connection.admit()` is handed the
+// web server's raw node:http request and its browser-cookie branch can throw
+// on hosts whose login ledger answers "unavailable". The web server's
+// route-level authentication already ran, so a 503 is demoted to the
+// structural fence instead of turning every panel request into "admission
+// unavailable". Explicit 401/403 verdicts still travel unchanged (below).
+// What the fence must never do is admit a request the structural fence would
+// have refused: a non-loopback Host or cross-site fetch is still 403.
+check('a throwing connection service falls back to the structural fence', () => {
   const connection = { admit: () => { throw new Error('bug') } }
-  assert.equal(rejectionFor(req({ host: '127.0.0.1:8080' }), connection), 503)
-  assert.equal(rejectionFor(req({ host: 'evil.example' }), connection), 503)
-  assert.equal(rejectionFor(req({ host: '127.0.0.1:8080', referer: 'dsh-app://app/' }), connection), 503)
+  assert.equal(rejectionFor(req({ host: '127.0.0.1:8080' }), connection), undefined)
+  assert.equal(rejectionFor(req({ host: 'evil.example' }), connection), 403)
+  assert.equal(rejectionFor(req({ host: '127.0.0.1:8080', referer: 'dsh-app://app/' }), connection), undefined)
+  assert.equal(rejectionFor(req({ host: '127.0.0.1:8080', origin: 'https://evil.example' }), connection), 403)
   assert.equal(rejectionFor(req({ host: '127.0.0.1:8080' }), {
     get admit() { throw new Error('service lookup failed') },
-  }), 503)
+  }), undefined)
 })
 check('no connection service means fence only', () => {
   assert.equal(rejectionFor(req({ host: '127.0.0.1:8080' }), undefined), undefined)
@@ -116,9 +125,10 @@ check('admit still outranks requestRejection when both exist', () => {
   }
   assert.equal(rejectionFor(req({ host: '127.0.0.1:8080' }), connection), 401)
 })
-check('a throwing requestRejection never bypasses Host authentication', () => {
+check('a throwing requestRejection falls back to the structural fence', () => {
   const connection = { requestRejection: () => { throw new Error('bug') } }
-  assert.equal(rejectionFor(req({ host: '127.0.0.1:8080' }), connection), 503)
+  assert.equal(rejectionFor(req({ host: '127.0.0.1:8080' }), connection), undefined)
+  assert.equal(rejectionFor(req({ host: 'evil.example' }), connection), 403)
 })
 check('a desktop request still respects Host 401/403', () => {
   const desktop = req({ host: '127.0.0.1:8080', referer: 'dsh-app://app/' })
@@ -135,20 +145,27 @@ check('rejection diagnostics contain fixed reason fields only', () => {
   })
   assert.equal(rejectionFor(request, undefined, record), 403)
   assert.equal(rejectionFor(request, { admit: () => ({ rejection: 401 }) }, record), 401)
-  assert.equal(rejectionFor(request, { admit: () => { throw new Error('exception-secret') } }, record), 503)
+  // A throwing Host service is demoted to the structural fence: the request
+  // is still rejected (403 origin-mismatch), and the demotion is logged with
+  // the fixed `admission-error-structural` reason rather than the exception.
+  assert.equal(rejectionFor(request, { admit: () => { throw new Error('exception-secret') } }, record), 403)
   assert.deepEqual(decisions, [
     { status: 403, source: 'structural', reason: 'origin-mismatch' },
     { status: 401, source: 'connection', reason: 'host-rejected' },
-    { status: 503, source: 'connection', reason: 'admission-error' },
+    { status: 503, source: 'connection', reason: 'admission-error-structural' },
+    { status: 403, source: 'structural', reason: 'origin-mismatch' },
   ])
   assert.equal(rejectionFor(req({ host: 'localhost:8080' }), undefined, record), undefined)
-  assert.equal(decisions.length, 3, 'successful requests do not emit diagnostics')
+  assert.equal(decisions.length, 4, 'successful requests do not emit diagnostics')
 })
 check('a diagnostic callback failure cannot change the rejection', () => {
   const brokenLog = () => { throw new Error('logger failed') }
   assert.equal(rejectionFor(req({ host: 'evil.example' }), undefined, brokenLog), 403)
   assert.equal(rejectionFor(req({ host: 'localhost' }), { admit: () => ({ rejection: 401 }) }, brokenLog), 401)
-  assert.equal(rejectionFor(req({ host: 'localhost' }), { admit: () => { throw new Error('service failed') } }, brokenLog), 503)
+  // Throwing Host service → demoted to the structural fence; loopback passes,
+  // a non-loopback Host is still refused even though the logger failed.
+  assert.equal(rejectionFor(req({ host: 'localhost' }), { admit: () => { throw new Error('service failed') } }, brokenLog), undefined)
+  assert.equal(rejectionFor(req({ host: 'evil.example' }), { admit: () => { throw new Error('service failed') } }, brokenLog), 403)
 })
 
 // What the plugin hands the fence is not the service but a view of it, because

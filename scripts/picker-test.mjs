@@ -338,14 +338,32 @@ ctx.__services.connection.admit = () => { throw new Error('exception-secret') }
 const sensitiveHeaders = {
   ...desktopHeaders, cookie: 'cookie-secret', authorization: 'Bearer auth-secret',
 }
+// DSH 0.3 fork patch (2.6.1): a throwing Host admission is demoted to the
+// structural fence (loopback Host + same-origin / desktop relay), because the
+// web server's route-level authentication already admitted the request. The
+// loopback desktop request therefore reaches the handler (200) instead of
+// being turned into a permanent 503 "admission unavailable" on the settings
+// panel. Explicit 401/403 verdicts above still travel unchanged.
 const unavailable = await callRoute(api(), 'GET', '/api/our-free-model/summary?token=query-secret', undefined, sensitiveHeaders)
-check('a failed Host admission returns 503 rather than bypassing authentication', unavailable.status, 503)
-check('the JSON error does not mislabel a Host failure as forbidden', unavailable.json.error, 'admission unavailable')
-check('events report the same Host failure',
-  (await callRoute(events, 'GET', '/api/our-free-model/events?token=query-secret', undefined, sensitiveHeaders)).status, 503)
-check('both route logs identify the Host admission failure',
+check('a failed Host admission falls back to the structural fence', unavailable.status, 200)
+check('the JSON error does not mislabel a Host failure as forbidden', unavailable.json.error, undefined)
+// The SSE surface now reaches its handler too, so drive it with a response
+// object that can carry the stream (callRoute's fake only has writeHead/end).
+let sseStatus = 0
+let sseBody = ''
+const sseReq = Object.assign(new EventEmitter(), new FakeRequest('GET', '/api/our-free-model/events?token=query-secret', undefined, sensitiveHeaders))
+const sseRes = Object.assign(new EventEmitter(), {
+  writeHead(status) { sseStatus = status },
+  write(text) { sseBody += text },
+  end() {},
+})
+events(sseReq, sseRes)
+sseRes.emit('close')
+check('events report the same Host fallback', sseStatus, 200)
+check('and the events stream still delivers its hello snapshot', sseBody.includes('event: hello'), true)
+check('both route logs identify the Host admission fallback',
   ['settings API', 'events'].every(surface => ctx.__logs.some(line =>
-    line.includes(`${surface} admission rejected status=503 source=connection reason=admission-error`))), true)
+    line.includes(`${surface} admission rejected status=503 source=connection reason=admission-error-structural`))), true)
 check('admission logs contain no sensitive request or exception strings',
   ctx.__logs.filter(line => line.includes('admission rejected'))
     .every(line => !/cookie-secret|auth-secret|query-secret|exception-secret|rebind\.example|dsh-app:/.test(line)), true)
